@@ -1,90 +1,143 @@
-using NAudio.CoreAudioApi;
+using System.Runtime.InteropServices;
+using static XboxHeadsetTray.CoreAudioInterop;
 
 namespace XboxHeadsetTray;
 
 internal sealed record PlaybackDeviceInfo(string Name, string State);
 
-internal static class HeadsetMonitor
+// Owned by the tray/UI thread. The COM callback only requests a refresh.
+internal sealed class HeadsetMonitor : IDisposable
 {
-    public static bool IsHeadsetConnected(string nameContains)
+    private readonly EndpointNotificationClient _notificationClient;
+    private IMMDeviceEnumerator? _enumerator;
+    private bool _registered;
+
+    public HeadsetMonitor(Action changed) => _notificationClient = new(changed);
+    public bool NotificationsAvailable => _registered;
+
+    private IMMDeviceEnumerator GetEnumerator()
     {
-        if (string.IsNullOrWhiteSpace(nameContains))
-            nameContains = "Xbox Headphones";
-
-        using var enumerator = new MMDeviceEnumerator();
-        var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.All);
-
-        bool found = false;
-        foreach (MMDevice device in devices)
+        if (_enumerator is null)
+        {
+            var type = Type.GetTypeFromCLSID(EnumeratorClsid, throwOnError: true)!;
+            _enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(type)!;
+        }
+        if (!_registered)
         {
             try
             {
-                string friendlyName;
-                DeviceState state;
-                try
-                {
-                    friendlyName = device.FriendlyName;
-                    state = device.State;
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (friendlyName.Contains(nameContains, StringComparison.OrdinalIgnoreCase)
-                    && (state & DeviceState.Active) == DeviceState.Active)
-                {
-                    found = true;
-                }
+                Marshal.ThrowExceptionForHR(_enumerator.RegisterEndpointNotificationCallback(_notificationClient));
+                _registered = true;
             }
-            finally
-            {
-                device.Dispose();
-            }
+            catch (COMException) { /* Retry at the next fallback check. */ }
         }
-
-        return found;
+        return _enumerator;
     }
 
-    public static List<PlaybackDeviceInfo> GetPlaybackDevices()
+    public bool IsHeadsetConnected(string nameContains)
+    {
+        IMMDeviceCollection? devices = null;
+        try
+        {
+            Marshal.ThrowExceptionForHR(GetEnumerator().EnumAudioEndpoints(Render, Active, out devices));
+            Marshal.ThrowExceptionForHR(devices.GetCount(out uint count));
+            for (uint i = 0; i < count; i++)
+            {
+                IMMDevice? device = null;
+                try
+                {
+                    Marshal.ThrowExceptionForHR(devices.Item(i, out device));
+                    if (ReadName(device).Contains(nameContains, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Recheck state in case it changed since enumeration.
+                        Marshal.ThrowExceptionForHR(device.GetState(out uint state));
+                        if ((state & Active) != 0)
+                            return true;
+                    }
+                }
+                catch (COMException) { /* Endpoint may disappear during enumeration. */ }
+                finally { Release(device); }
+            }
+            return false;
+        }
+        finally { Release(devices); }
+    }
+
+    public List<PlaybackDeviceInfo> GetPlaybackDevices()
     {
         var result = new List<PlaybackDeviceInfo>();
-        using var enumerator = new MMDeviceEnumerator();
-        var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.All);
-
-        foreach (MMDevice device in devices)
+        IMMDeviceCollection? devices = null;
+        try
         {
-            try
+            Marshal.ThrowExceptionForHR(GetEnumerator().EnumAudioEndpoints(Render, AllStates, out devices));
+            Marshal.ThrowExceptionForHR(devices.GetCount(out uint count));
+            for (uint i = 0; i < count; i++)
             {
-                string name;
-                string state;
-
+                IMMDevice? device = null;
                 try
                 {
-                    name = device.FriendlyName;
+                    Marshal.ThrowExceptionForHR(devices.Item(i, out device));
+                    string name;
+                    string state;
+                    try { name = ReadName(device); }
+                    catch (COMException ex) { name = $"(Name unavailable: {ex.Message})"; }
+                    try
+                    {
+                        Marshal.ThrowExceptionForHR(device.GetState(out uint value));
+                        state = value switch
+                        {
+                            1 => "Active", 2 => "Disabled", 4 => "NotPresent", 8 => "Unplugged",
+                            _ => $"Unknown ({value})"
+                        };
+                    }
+                    catch (COMException ex) { state = $"Unknown ({ex.Message})"; }
+                    result.Add(new(name, state));
                 }
-                catch (Exception ex)
-                {
-                    name = $"(Name unavailable: {ex.Message})";
-                }
-
-                try
-                {
-                    state = device.State.ToString();
-                }
-                catch (Exception ex)
-                {
-                    state = $"Unknown ({ex.Message})";
-                }
-
-                result.Add(new PlaybackDeviceInfo(name, state));
+                catch (COMException) { /* Endpoint disappeared. */ }
+                finally { Release(device); }
             }
-            finally
-            {
-                device.Dispose();
-            }
+            return result;
         }
-
-        return result;
+        finally { Release(devices); }
     }
+
+    private static string ReadName(IMMDevice device)
+    {
+        IPropertyStore? store = null;
+        PropVariant value = default;
+        try
+        {
+            Marshal.ThrowExceptionForHR(device.OpenPropertyStore(0, out store)); // STGM_READ
+            var key = FriendlyName;
+            Marshal.ThrowExceptionForHR(store.GetValue(ref key, out value));
+            return value.Type == 31 // VT_LPWSTR
+                ? Marshal.PtrToStringUni(value.Pointer) ?? "Unknown"
+                : "Unknown";
+        }
+        finally
+        {
+            PropVariantClear(ref value);
+            Release(store);
+        }
+    }
+
+    // Reset after an audio-service failure; next check recreates the COM object.
+    public void Reset()
+    {
+        if (_enumerator is null) return;
+        try
+        {
+            if (_registered)
+                _enumerator.UnregisterEndpointNotificationCallback(_notificationClient);
+        }
+        catch (COMException) { }
+        finally
+        {
+            _registered = false;
+            Release(_enumerator);
+            _enumerator = null;
+        }
+    }
+
+    public void Dispose() => Reset();
 }

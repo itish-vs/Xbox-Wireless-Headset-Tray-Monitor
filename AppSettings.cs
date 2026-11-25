@@ -6,6 +6,8 @@ internal sealed class AppSettings
 {
     public string DeviceNameContains { get; set; } = "Xbox Headphones";
 
+    public int FallbackCheckSeconds { get; set; } = 60;
+
     public static string SettingsPath => Path.Combine(
         AppContext.BaseDirectory,
         "settings.json");

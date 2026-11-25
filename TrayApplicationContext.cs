@@ -10,11 +10,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _contextMenu;
     private readonly ToolStripMenuItem _statusMenuItem;
-    private readonly System.Windows.Forms.Timer _pollTimer;
+    private readonly System.Windows.Forms.Timer _fallbackTimer;
+    private readonly System.Windows.Forms.Timer _eventTimer;
+    private readonly Control _dispatcher;
+    private readonly HeadsetMonitor _monitor;
+    private readonly Icon _checkingIcon;
+    private readonly Icon _connectedIcon;
+    private readonly Icon _disconnectedIcon;
+    private int _refreshQueued;
+    private const int RecoveryIntervalMs = 5000;
     private readonly AppSettings _settings;
-    private Icon? _currentIcon;
+
     private bool? _lastConnectedState;
-    private bool _isDisposed;
+    private volatile bool _isDisposed;
 
     public TrayApplicationContext()
     {
@@ -39,21 +47,50 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(exitMenuItem);
 
-        _currentIcon = CreateStatusIcon(Color.Gray);
+        _checkingIcon = CreateStatusIcon(Color.Gray);
+        _connectedIcon = CreateStatusIcon(Color.LimeGreen);
+        _disconnectedIcon = CreateStatusIcon(Color.Firebrick);
         _notifyIcon = new NotifyIcon
         {
-            Icon = _currentIcon,
+            Icon = _checkingIcon,
             Text = "Xbox Headset: Checking...",
             ContextMenuStrip = _contextMenu,
             Visible = true
         };
         _notifyIcon.DoubleClick += (_, _) => CheckHeadset();
 
-        _pollTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-        _pollTimer.Tick += (_, _) => CheckHeadset();
-        _pollTimer.Start();
-
+        // Force creation of a UI-thread handle before registering native callbacks.
+        _dispatcher = new Control();
+        _ = _dispatcher.Handle;
+        _eventTimer = new System.Windows.Forms.Timer { Interval = 250 };
+        _eventTimer.Tick += (_, _) =>
+        {
+            _eventTimer.Stop();
+            Interlocked.Exchange(ref _refreshQueued, 0);
+            CheckHeadset();
+        };
+        _fallbackTimer = new System.Windows.Forms.Timer { Interval = RecoveryIntervalMs };
+        _fallbackTimer.Tick += (_, _) => CheckHeadset();
+        _monitor = new HeadsetMonitor(QueueRefresh);
         CheckHeadset();
+        _fallbackTimer.Start();
+    }
+
+    private void QueueRefresh()
+    {
+        if (_isDisposed || Interlocked.Exchange(ref _refreshQueued, 1) != 0)
+            return;
+        try
+        {
+            _dispatcher.BeginInvoke((Action)(() =>
+            {
+                if (!_isDisposed) _eventTimer.Start();
+            }));
+        }
+        catch (InvalidOperationException)
+        {
+            Interlocked.Exchange(ref _refreshQueued, 0);
+        }
     }
 
     private void CheckHeadset()
@@ -63,12 +100,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         try
         {
-            bool connected = HeadsetMonitor.IsHeadsetConnected(_settings.DeviceNameContains);
+            bool connected = _monitor.IsHeadsetConnected(_settings.DeviceNameContains);
             SetStatus(connected);
         }
         catch (Exception ex)
         {
+            _monitor.Reset();
             SetUnavailable(ex.Message);
+        }
+        finally
+        {
+            int interval = _monitor.NotificationsAvailable
+                ? Math.Clamp(_settings.FallbackCheckSeconds, 5, 3600) * 1000
+                : RecoveryIntervalMs;
+            if (_fallbackTimer.Interval != interval)
+                _fallbackTimer.Interval = interval;
         }
     }
 
@@ -82,22 +128,26 @@ internal sealed class TrayApplicationContext : ApplicationContext
         string message = $"Xbox Wireless Headset: {status}";
         _statusMenuItem.Text = message;
         _notifyIcon.Text = connected ? "Xbox Headset: Connected" : "Xbox Headset: Disconnected";
-        ReplaceIcon(connected ? Color.LimeGreen : Color.Firebrick);
+        _notifyIcon.Icon = connected ? _connectedIcon : _disconnectedIcon;
     }
 
     private void SetUnavailable(string reason)
     {
+        string message = $"Status unavailable: {reason}";
+        if (_lastConnectedState is null && _statusMenuItem.Text == message)
+            return;
         _lastConnectedState = null;
-        _statusMenuItem.Text = $"Status unavailable: {reason}";
+        _statusMenuItem.Text = message;
         _notifyIcon.Text = "Xbox Headset: Status unavailable";
-        ReplaceIcon(Color.Firebrick);
+        if (_notifyIcon.Icon != _disconnectedIcon)
+            _notifyIcon.Icon = _disconnectedIcon;
     }
 
     private void ShowPlaybackDevices()
     {
         try
         {
-            List<PlaybackDeviceInfo> devices = HeadsetMonitor.GetPlaybackDevices();
+            List<PlaybackDeviceInfo> devices = _monitor.GetPlaybackDevices();
             var text = new StringBuilder();
             text.AppendLine($"Name filter: {_settings.DeviceNameContains}");
             text.AppendLine($"Settings: {AppSettings.SettingsPath}");
@@ -143,15 +193,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private void ReplaceIcon(Color color)
-    {
-        Icon nextIcon = CreateStatusIcon(color);
-        Icon? previousIcon = _currentIcon;
-        _currentIcon = nextIcon;
-        _notifyIcon.Icon = nextIcon;
-        previousIcon?.Dispose();
-    }
-
     private static Icon CreateStatusIcon(Color color)
     {
         using var bitmap = new Bitmap(32, 32);
@@ -181,21 +222,37 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    protected override void ExitThreadCore()
+    private void Cleanup()
     {
         if (!_isDisposed)
         {
             _isDisposed = true;
-            _pollTimer.Stop();
-            _pollTimer.Dispose();
+            _fallbackTimer.Stop();
+            _eventTimer.Stop();
+            _monitor.Dispose();
+            _fallbackTimer.Dispose();
+            _eventTimer.Dispose();
+            _dispatcher.Dispose();
             _notifyIcon.Visible = false;
             _notifyIcon.Dispose();
             _contextMenu.Dispose();
-            _currentIcon?.Dispose();
-            _currentIcon = null;
+            _checkingIcon.Dispose();
+            _connectedIcon.Dispose();
+            _disconnectedIcon.Dispose();
         }
 
+    }
+
+    protected override void ExitThreadCore()
+    {
+        Cleanup();
         base.ExitThreadCore();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) Cleanup();
+        base.Dispose(disposing);
     }
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
