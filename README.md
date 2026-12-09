@@ -32,6 +32,8 @@ For a self-contained alternative (larger deployment, no installed desktop runtim
 dotnet publish .\XboxHeadsetTray.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o .\publish-standalone
 ```
 
+[![Architecture diagram of itish-vs/xbox-wireless-headset-tray-monitor](https://gitdiagram.com/itish-vs/xbox-wireless-headset-tray-monitor/diagram.png)](https://gitdiagram.com/itish-vs/xbox-wireless-headset-tray-monitor?utm_source=readme&utm_medium=picture)
+
 ## Configuration
 
 Default `settings.json` is included in the project and copied to build and publish outputs. It stays external to the single-file executable so you can edit it. If deleted, the application recreates it on launch. Existing settings without the new field continue to work; the default is applied automatically. To adjust fallback checks, edit the file and restart the application:
